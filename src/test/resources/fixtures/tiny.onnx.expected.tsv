@@ -1,0 +1,10 @@
+ir_version	14
+nodes	7
+params	122
+op	Conv
+op	Relu
+op	GlobalAveragePool
+op	Flatten
+op	Gemm
+op	Softmax
+op	Relu

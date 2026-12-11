@@ -1,0 +1,39 @@
+<idea-plugin>
+  <id>io.github.aaronheno.onnxviewer</id>
+  <name>ONNX &amp; TFLite Model Viewer</name>
+  <vendor>Aaronheno</vendor>
+  <description><![CDATA[
+    <p>Opens machine-learning model files as a read-only summary inside the IDE, so you can check a model's
+    inputs, outputs, operators and size without leaving the editor or running Python.</p>
+    <ul>
+      <li><b>ONNX (.onnx)</b>: IR version, opset imports, producer, doc string and metadata; graph inputs and outputs
+      with element type and shape (symbolic dimensions by name); every node with its inputs, outputs and attributes,
+      with a count per op type; initializers with type, shape, element count and size, and the total parameter
+      count. Models that keep their weights in external data files are recognised and the files are named.</li>
+      <li><b>TensorFlow Lite (.tflite)</b>: schema version and description, subgraphs, tensors with type, shape and
+      quantization scale and zero point, operators by builtin name, inputs and outputs, and a parameter estimate
+      from the buffer sizes.</li>
+      <li><b>Keras 3 (.keras)</b>: metadata, model class, optimizer and loss, and the layer list with key settings
+      such as units, filters and activation, with input and output shapes where the file records them.</li>
+    </ul>
+    <p>Every table can be sorted by clicking a column header and narrowed with the filter field. Large files are
+    read without loading the weights into memory. Damaged or truncated files show what could be read and where
+    reading stopped.</p>
+    <p>Not supported: editing, graph diagrams, reading tensor values, the HDF5 weights inside .keras files, legacy
+    Keras .h5 files, TFLite operator options and signatures, and the contents of ONNX control-flow subgraphs
+    (they are summarised by node count). External weight files are named but not read.</p>
+  ]]></description>
+  <change-notes><![CDATA[
+    <p>0.1.0: first release. Viewer for .onnx, .tflite and .keras files.</p>
+  ]]></change-notes>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <fileType name="ONNX Model" implementationClass="io.github.aaronheno.onnxviewer.ModelFileType"
+              fieldName="ONNX" extensions="onnx"/>
+    <fileType name="TensorFlow Lite Model" implementationClass="io.github.aaronheno.onnxviewer.ModelFileType"
+              fieldName="TFLITE" extensions="tflite"/>
+    <fileType name="Keras Model" implementationClass="io.github.aaronheno.onnxviewer.ModelFileType"
+              fieldName="KERAS" extensions="keras"/>
+    <fileEditorProvider implementation="io.github.aaronheno.onnxviewer.ModelEditorProvider"/>
+  </extensions>
+</idea-plugin>

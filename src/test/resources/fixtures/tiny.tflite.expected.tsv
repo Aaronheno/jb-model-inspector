@@ -1,0 +1,18 @@
+tf_version	2.22.0
+params	82
+buffer_bytes	440
+input	serving_default_image:0	[-1, 8, 8, 1]
+output	StatefulPartitionedCall:0	[-1, 10]
+op	CONV_2D
+op	MEAN
+op	FULLY_CONNECTED
+op	SOFTMAX
+tensor	0	serving_default_image:0	0.0	0
+tensor	1	MatMul1	0.0	0
+tensor	2	Mean/reduction_indices	0.0	0
+tensor	3	Conv2D	0.0	0
+tensor	4	Conv2D1	0.0	0
+tensor	5	Relu;Conv2D	0.0	0
+tensor	6	Mean	0.0	0
+tensor	7	MatMul2	0.0	0
+tensor	8	StatefulPartitionedCall:0	0.0	0

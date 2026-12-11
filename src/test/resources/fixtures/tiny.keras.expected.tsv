@@ -1,0 +1,7 @@
+keras_version	3.16.0
+layer	InputLayer	image
+layer	Conv2D	conv
+layer	MaxPooling2D	pool
+layer	Flatten	flatten
+layer	Dropout	dropout
+layer	Dense	probs
