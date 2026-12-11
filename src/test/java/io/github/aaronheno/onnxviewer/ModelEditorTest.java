@@ -52,6 +52,15 @@ public class ModelEditorTest extends BasePlatformTestCase {
     assertEquals("external.onnx.data", info.notes.get(0).substring(info.notes.get(0).lastIndexOf(' ') + 1));
   }
 
+  public void testClosedEditorCancelsItsParse() throws Exception {
+    VirtualFile file = myFixture.copyFileToProject("quant.tflite");
+    ModelFileEditor editor = (ModelFileEditor) new ModelEditorProvider().createEditor(getProject(), file);
+    Disposer.dispose(editor);
+    // the parse begun on opening is cancelled the same way: dispose() cancels the input it is reading
+    ModelInfo info = editor.parse(io.github.aaronheno.onnxviewer.core.ByteInput.of(file.contentsToByteArray()));
+    assertEquals("Stopped: cancelled", info.error);
+  }
+
   private void open(String name, ModelFileType type, String table) throws Exception {
     VirtualFile file = myFixture.copyFileToProject(name);
     assertEquals(new File(getTestDataPath(), name).length(), file.getLength());

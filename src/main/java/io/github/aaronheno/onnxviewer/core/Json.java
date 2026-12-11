@@ -11,17 +11,26 @@ import java.util.Map;
  */
 final class Json {
   private static final int MAX_DEPTH = 256;
+  // an empty object is 3 bytes of text but ~60 bytes of heap: without a cap a 60 KB deflated config.json fills 1 GB
+  private static final int MAX_VALUES = 1_000_000;
   private final String s;
   private final String source;
+  private final ByteInput in; // the file the text came from, only to see whether reading was cancelled
   private int i;
+  private int values;
 
-  private Json(String s, String source) {
+  private Json(String s, String source, ByteInput in) {
     this.s = s;
     this.source = source;
+    this.in = in;
   }
 
   static Object parse(String text, String source) {
-    Json j = new Json(text, source);
+    return parse(text, source, ByteInput.of(new byte[0])); // never cancelled
+  }
+
+  static Object parse(String text, String source, ByteInput in) {
+    Json j = new Json(text, source, in);
     Object v = j.value(0);
     j.ws();
     if (j.i < text.length()) throw j.error("unexpected text after the JSON value");
@@ -30,6 +39,8 @@ final class Json {
 
   private Object value(int depth) {
     if (depth > MAX_DEPTH) throw error("nested more than " + MAX_DEPTH + " levels deep");
+    if (++values > MAX_VALUES) throw error("more than " + ModelInfo.count(MAX_VALUES) + " values");
+    in.checkCancelled();
     ws();
     if (i >= s.length()) throw error("unexpected end of JSON");
     char c = s.charAt(i);

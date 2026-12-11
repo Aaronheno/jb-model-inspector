@@ -7,7 +7,7 @@
     inputs, outputs, operators and size without leaving the editor or running Python.</p>
     <ul>
       <li><b>ONNX (.onnx)</b>: IR version, opset imports, producer, doc string and metadata; graph inputs and outputs
-      with element type and shape (symbolic dimensions by name); every node with its inputs, outputs and attributes,
+      with element type and shape (symbolic dimensions by name); the nodes with their inputs, outputs and attributes,
       with a count per op type; initializers with type, shape, element count and size, and the total parameter
       count. Models that keep their weights in external data files are recognised and the files are named.</li>
       <li><b>TensorFlow Lite (.tflite)</b>: schema version and description, subgraphs, tensors with type, shape and
@@ -16,14 +16,20 @@
       <li><b>Keras 3 (.keras)</b>: metadata, model class, optimizer and loss, and the layer list with key settings
       such as units, filters and activation, with input and output shapes where the file records them.</li>
     </ul>
-    <p>Every table can be sorted by clicking a column header and narrowed with the filter field. Large files are
-    read without loading the weights into memory. Damaged or truncated files show what could be read and where
-    reading stopped.</p>
+    <p>Every table can be sorted by clicking a column header and narrowed with the filter field. Files on the
+    local disk are read in place, at any size, without loading the weights into memory. A file that is not on
+    the local disk, such as a model inside a .zip or .jar archive, is read into memory whole and refused if it is
+    larger than 256 MB. Damaged or truncated files show what could be read and where reading stopped.</p>
     <p>Not supported: editing, graph diagrams, reading tensor values, the HDF5 weights inside .keras files, legacy
     Keras .h5 files, TFLite operator options and signatures, and the contents of ONNX control-flow subgraphs
-    (they are summarised by node count). External weight files are named but not read.</p>
+    (they are summarised by node count). External weight files are not read. In very large models the
+    tables stop at 200,000 rows, and long input, output and attribute lists are shortened.</p>
   ]]></description>
   <change-notes><![CDATA[
+    <p>0.1.1: text from a model file is never rendered as HTML. The time and memory a hostile or damaged file
+    can cost now grow at most in proportion to its size (for a .keras file, its size plus that of its unpacked
+    JSON entries, each limited to 64 MB). Files on the local disk have no size limit, so a very large one can
+    still take a while; closing the tab stops reading it.</p>
     <p>0.1.0: first release. Viewer for .onnx, .tflite and .keras files.</p>
   ]]></change-notes>
   <depends>com.intellij.modules.platform</depends>

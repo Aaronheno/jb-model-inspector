@@ -41,9 +41,11 @@ final class ZipReader {
     if (dirStart < 0 || dirSize < 0 || dirSize > in.size() - dirStart || total < 0 || total > dirSize / 46) {
       throw new FormatException(eocd, "zip directory does not fit in the file (truncated archive?)");
     }
+    if (total > ModelInfo.MAX_ROWS) throw new FormatException(eocd, "the archive lists " + ModelInfo.count(total) + " entries, more than the " + ModelInfo.count(ModelInfo.MAX_ROWS) + " this viewer reads");
     List<Entry> entries = new ArrayList<>();
     long p = dirStart;
     for (long k = 0; k < total; k++) {
+      in.checkCancelled();
       if (in.i32(p) != 0x02014b50) throw new FormatException(p, "bad zip directory entry");
       int method = in.u16(p + 10);
       long compressed = in.u32(p + 20);

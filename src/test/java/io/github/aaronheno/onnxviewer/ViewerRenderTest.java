@@ -3,8 +3,12 @@ package io.github.aaronheno.onnxviewer;
 import com.intellij.testFramework.fixtures.BasePlatformTestCase;
 import com.intellij.ui.ComponentUtil;
 import com.intellij.util.ui.UIUtil;
+import javax.swing.JComponent;
+import javax.swing.JEditorPane;
+import javax.swing.JLabel;
 import javax.swing.JScrollPane;
 import javax.swing.JTable;
+import javax.swing.plaf.basic.BasicHTML;
 import io.github.aaronheno.onnxviewer.core.ByteInput;
 import io.github.aaronheno.onnxviewer.core.ModelInfo;
 import io.github.aaronheno.onnxviewer.core.ModelParsers;
@@ -31,6 +35,40 @@ public class ViewerRenderTest extends BasePlatformTestCase {
     render("quant.tflite", 0, "Tensors", "tflite-tensors.png");
     render("tiny.keras", 0, "Layers", "keras-layers.png");
     render("tiny.onnx", 700, "Operators", "onnx-truncated.png");
+  }
+
+  /** Text from the file must never reach Swing's HTML renderer: an {@code <img src>} there makes the IDE fetch the URL. */
+  public void testFileTextIsNeverRenderedAsHtml() {
+    ModelInfo info = new ModelInfo("ONNX");
+    info.notes.add("<html><b>note</b>");
+    info.overview.put("<html><b>key</b>", "<html><b>producer</b>");
+    info.table("Operators", "Nodes", "#", "Name").row(0L, "<html><b>node</b>");
+    ModelViewer viewer = new ModelViewer(info);
+    int cells = 0;
+    for (JTable table : UIUtil.uiTraverser(viewer).filter(JTable.class)) {
+      for (int r = 0; r < table.getRowCount(); r++) {
+        for (int c = 0; c < table.getColumnCount(); c++) {
+          JComponent cell = (JComponent) table.prepareRenderer(table.getCellRenderer(r, c), r, c);
+          assertNull(table.getValueAt(r, c) + " is rendered as HTML", cell.getClientProperty(BasicHTML.propertyKey));
+          cells++;
+        }
+      }
+    }
+    assertEquals(4, cells);
+    for (JLabel label : UIUtil.uiTraverser(viewer).filter(JLabel.class)) {
+      assertNull(label.getText() + " is rendered as HTML", label.getClientProperty(BasicHTML.propertyKey));
+    }
+  }
+
+  /** The error label is copyable, and a copyable JBLabel shows its text in an HTML pane: the error can quote the file. */
+  public void testErrorTextIsNotRenderedAsHtml() throws Exception {
+    byte[] bytes = {0, 0, 0, 0, '<', 'h', '1', '>'}; // a TFLite file identifier is quoted in the error
+    ModelInfo info = ModelParsers.parse(ByteInput.of(bytes), "m.tflite");
+    assertTrue(info.error, info.error.contains("\"<h1>\""));
+    JEditorPane pane = UIUtil.uiTraverser(new ModelViewer(info)).filter(JEditorPane.class).first();
+    assertNotNull(pane);
+    String shown = pane.getDocument().getText(0, pane.getDocument().getLength());
+    assertTrue(shown, shown.contains("\"<h1>\""));
   }
 
   /** Renders {@code fixture}, cut to {@code cut} bytes when cut > 0, with {@code tab} selected. */

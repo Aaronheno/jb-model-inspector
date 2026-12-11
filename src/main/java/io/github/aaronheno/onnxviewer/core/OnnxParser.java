@@ -86,8 +86,8 @@ public final class OnnxParser {
         case 5 -> modelVersion = r.int64();
         case 6 -> doc = r.string(TEXT);
         case 7 -> graph(r.message());
-        case 8 -> opset(r.message());
-        case 14 -> metadata.add(entry(r.message()));
+        case 8 -> keep(opsets, opset(r.message()));
+        case 14 -> keep(metadata, entry(r.message()));
         case 25 -> {
           functionCount++;
           r.skip();
@@ -104,8 +104,12 @@ public final class OnnxParser {
         case 1 -> node(r.message());
         case 2 -> graphName = r.string(NAME);
         case 5 -> initializer(r.message());
-        case 11 -> inputs.add(valueInfo(r.message()));
-        case 12 -> outputs.add(valueInfo(r.message()));
+        case 11 -> {
+          if (!keep(inputs, valueInfo(r.message()))) io.dropped++;
+        }
+        case 12 -> {
+          if (!keep(outputs, valueInfo(r.message()))) io.dropped++;
+        }
         case 15 -> {
           // shortcut: sparse initializers are counted, not listed or added to parameters, read them if models use them
           sparseCount++;
@@ -142,7 +146,9 @@ public final class OnnxParser {
       }
     }
     String type = dom.isEmpty() || dom.equals("ai.onnx") ? op : op + " (" + dom + ")";
-    opCounts.merge(type, 1L, Long::sum);
+    // past the row limit further distinct op types are pooled, so a file of unique names cannot fill the heap
+    boolean pooled = opCounts.size() >= ModelInfo.MAX_ROWS - 1 && !opCounts.containsKey(type);
+    opCounts.merge(pooled ? "(other op types)" : type, 1L, Long::sum);
     nodes.row(nodeCount++, type, name, ins.toString(), outs.toString(), attrs.toString());
   }
 
@@ -254,10 +260,11 @@ public final class OnnxParser {
     String storage = "inline";
     if (t.external) {
       String file = t.location == null ? "(no location)" : t.location;
-      externalFiles.add(file);
+      if (externalFiles.size() < ModelInfo.MAX_ROWS) externalFiles.add(file);
       storage = "external: " + file;
     }
-    initNames.add(t.name);
+    // shortcut: past MAX_ROWS initializers, older-IR graph inputs that are initializers stay listed as inputs; raise it if real models get there
+    if (initNames.size() < ModelInfo.MAX_ROWS) initNames.add(t.name);
     inits.row(initCount++, t.name, typeName(t.type), shapeText(t.dims), elements, size, storage);
   }
 
@@ -373,7 +380,7 @@ public final class OnnxParser {
     return "[" + dims + "]";
   }
 
-  private void opset(ProtoReader r) {
+  private static String[] opset(ProtoReader r) {
     String dom = "";
     long version = 0;
     while (r.next()) {
@@ -381,7 +388,12 @@ public final class OnnxParser {
       else if (r.field == 2) version = r.int64();
       else r.skip();
     }
-    opsets.add(new String[] {dom.isEmpty() ? "ai.onnx" : dom, Long.toString(version)});
+    return new String[] {dom.isEmpty() ? "ai.onnx" : dom, Long.toString(version)};
+  }
+
+  /** Adds unless the list holds MAX_ROWS items: a file of millions of 2-byte entries would otherwise fill the heap. */
+  private static boolean keep(List<String[]> list, String[] item) {
+    return list.size() < ModelInfo.MAX_ROWS && list.add(item);
   }
 
   private static String[] entry(ProtoReader r) {
@@ -420,7 +432,9 @@ public final class OnnxParser {
     opCounts.forEach(opTypes::row);
 
     if (!externalFiles.isEmpty()) {
-      info.notes.add("Tensor data is stored in external files, which are not read: " + String.join(", ", externalFiles));
+      TextList files = new TextList(16); // one header line: a file per tensor would otherwise make it megabytes long
+      externalFiles.forEach(files::add);
+      info.notes.add("Tensor data is stored in external files, which are not read: " + files);
     }
     if (hidden > 0) info.notes.add(count(hidden) + " graph inputs are initializers (older IR) and are listed under Initializers.");
     if (sparseCount > 0) info.notes.add(count(sparseCount) + " sparse initializers are not listed or counted.");

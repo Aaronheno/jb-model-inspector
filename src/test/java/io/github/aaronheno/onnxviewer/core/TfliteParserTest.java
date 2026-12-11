@@ -8,6 +8,9 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
@@ -136,6 +139,147 @@ public class TfliteParserTest {
     Arrays.fill(shape, 1);
     ModelInfo info = Fixtures.parse(model(3, null, 50_000, shape), "m.tflite");
     assertTrue(info.error, info.error.contains("refers to the same data far more often"));
+  }
+
+  @Test
+  public void fanOutFromDiskStopsWithinSeconds() throws IOException {
+    // 130,000 subgraph offsets point at one subgraph whose 130,000 tensor offsets point at one empty tensor: 1.7e10
+    // tensor visits from a 1 MB file, each read far from the one before (this took minutes before the fix)
+    int n = 130_000;
+    FlatBuilder b = new FlatBuilder("TFL3");
+    int model = b.table(3, 0, 0); // version, operator_codes, subgraphs
+    b.root(model);
+    int subgraphs = b.vector(n);
+    b.link(slot(model, 2), subgraphs);
+    int sg = b.table(0); // tensors
+    for (int k = 0; k < n; k++) b.link(element(subgraphs, k), sg);
+    int tensors = b.vector(n);
+    b.link(slot(sg, 0), tensors);
+    int tensor = b.table();
+    for (int k = 0; k < n; k++) b.link(element(tensors, k), tensor);
+    Path file = Files.createTempFile("fanout", ".tflite");
+    try {
+      Files.write(file, b.toBytes());
+      long start = System.nanoTime();
+      ModelInfo info;
+      try (ByteInput in = ByteInput.open(file)) {
+        info = ModelParsers.parse(in, "m.tflite");
+      }
+      long ms = (System.nanoTime() - start) / 1_000_000;
+      assertTrue(info.error, info.error.contains("refers to the same data far more often"));
+      assertTrue("took " + ms + " ms", ms < 5_000);
+    } finally {
+      Files.delete(file);
+    }
+  }
+
+  @Test
+  public void opRowTextIsChargedToTheBudget() {
+    // 100 op offsets point at one op whose inputs and outputs list one tensor with a 1,100-byte name 64 times: each
+    // row copied 130 KB of names for 130 budget units, so a 160 KB file filled 1.6 GB
+    FlatBuilder b = new FlatBuilder("TFL3");
+    int model = b.table(3, 0, 0); // version, operator_codes, subgraphs
+    b.root(model);
+    int subgraphs = b.vector(1);
+    b.link(slot(model, 2), subgraphs);
+    int sg = b.table(0, 0, 0, 0); // tensors, inputs, outputs, operators
+    b.link(element(subgraphs, 0), sg);
+    int tensors = b.vector(1);
+    b.link(slot(sg, 0), tensors);
+    int tensor = b.table(0, 0, 0, 0); // shape, type, buffer, name
+    b.link(element(tensors, 0), tensor);
+    b.link(slot(tensor, 3), b.string("t".repeat(1100)));
+    int ops = b.vector(100);
+    b.link(slot(sg, 3), ops);
+    int op = b.table(0, 0, 0); // opcode_index, inputs, outputs
+    for (int k = 0; k < 100; k++) b.link(element(ops, k), op);
+    int names = b.ints(new int[64]);
+    b.link(slot(op, 1), names);
+    b.link(slot(op, 2), names);
+    byte[] bytes = b.toBytes();
+    ModelInfo info = Fixtures.parse(bytes, "m.tflite");
+    assertNotNull(info.error);
+    assertTrue(info.error, info.error.contains("refers to the same data far more often"));
+    long text = 0;
+    for (Object[] row : info.table("Operators").rows) text += ((String) row[3]).length() + ((String) row[4]).length();
+    assertTrue(text + " characters in the op rows", text <= 4L * bytes.length + (1 << 20));
+  }
+
+  @Test
+  public void textPastTheRowLimitIsNotKept() {
+    // every op code entry and every tensor points at one table: a copy of its text per entry could fill the heap
+    int n = ModelInfo.MAX_ROWS + 1;
+    FlatBuilder b = new FlatBuilder("TFL3");
+    int model = b.table(3, 0, 0); // version, operator_codes, subgraphs
+    b.root(model);
+    int codes = b.vector(n);
+    b.link(slot(model, 1), codes);
+    int code = b.table(0, 0, 1, 32); // CUSTOM
+    for (int k = 0; k < n; k++) b.link(element(codes, k), code);
+    b.link(slot(code, 1), b.string("MyOp"));
+    int subgraphs = b.vector(1);
+    b.link(slot(model, 2), subgraphs);
+    int sg = b.table(0, 0, 0, 0); // tensors, inputs, outputs, operators
+    b.link(element(subgraphs, 0), sg);
+    int tensors = b.vector(n);
+    b.link(slot(sg, 0), tensors);
+    int tensor = b.table(0, 9, 0, 0); // shape, type INT8, buffer, name
+    for (int k = 0; k < n; k++) b.link(element(tensors, k), tensor);
+    b.link(slot(tensor, 3), b.string("t"));
+    int ops = b.vector(2);
+    b.link(slot(sg, 3), ops);
+    for (int k = 0; k < 2; k++) {
+      int op = b.table(k == 0 ? 0 : n - 1, 0, 0); // opcode_index, inputs, outputs
+      b.link(element(ops, k), op);
+      b.link(slot(op, 1), b.ints(0, n - 1));
+      b.link(slot(op, 2), b.ints(0));
+    }
+    ModelInfo info = Fixtures.parse(b.toBytes(), "m.tflite");
+    assertNull(info.error);
+    List<Object[]> rows = info.table("Operators").rows;
+    assertEquals("CUSTOM: MyOp", rows.get(0)[2]);
+    assertEquals("t, (past the first 200,000 tensors)", rows.get(0)[3]);
+    assertEquals("(past the first 200,000 op codes)", rows.get(1)[2]);
+    assertEquals(ModelInfo.count(n), info.overview.get("Tensors"));
+  }
+
+  @Test
+  public void distinctOpTypesArePooledPastTheRowLimit() {
+    // no operator codes, so every op's opcode index is invalid and names its own op type
+    int n = ModelInfo.MAX_ROWS + 5;
+    FlatBuilder b = new FlatBuilder("TFL3");
+    int model = b.table(3, 0, 0); // version, operator_codes, subgraphs
+    b.root(model);
+    int subgraphs = b.vector(1);
+    b.link(slot(model, 2), subgraphs);
+    int sg = b.table(0, 0, 0, 0); // tensors, inputs, outputs, operators
+    b.link(element(subgraphs, 0), sg);
+    int ops = b.vector(n);
+    b.link(slot(sg, 3), ops);
+    for (int k = 0; k < n; k++) b.link(element(ops, k), b.table(k)); // opcode_index
+    ModelInfo info = Fixtures.parse(b.toBytes(), "m.tflite");
+    assertNull(info.error);
+    ModelInfo.Table types = info.table("Op types");
+    assertEquals(ModelInfo.MAX_ROWS, types.rows.size());
+    assertEquals(0, types.dropped);
+    assertEquals(6L, types.find(0, "(other op types)")[1]);
+    assertEquals("invalid opcode index 7", types.rows.get(7)[0]);
+    assertEquals(ModelInfo.count(n), info.overview.get("Operators"));
+  }
+
+  @Test
+  public void externalFileNoteIsCapped() {
+    FlatBuilder b = new FlatBuilder("TFL3");
+    int model = b.table(3, 0, 0, 0, 0, 0, 0, 0, 0, 0); // field 8: external_buffer_groups, 9: external_buffers
+    b.root(model);
+    int ext = b.vector(1000);
+    b.link(slot(model, 9), ext);
+    for (int k = 0; k < 1000; k++) b.link(element(ext, k), b.table(k + 1, k)); // id, group (no group names)
+    ModelInfo info = Fixtures.parse(b.toBytes(), "m.tflite");
+    assertNull(info.error);
+    String note = info.notes.get(1);
+    assertTrue(note, note.startsWith("Some weights are stored in external files, which are not read: group 0, group 1, "));
+    assertTrue(note, note.endsWith(", ... (+984 more)"));
   }
 
   @Test

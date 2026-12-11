@@ -1,5 +1,6 @@
 package io.github.aaronheno.onnxviewer;
 
+import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.OnePixelSplitter;
 import com.intellij.ui.ScrollPaneFactory;
@@ -24,6 +25,7 @@ import javax.swing.JPanel;
 import javax.swing.RowFilter;
 import javax.swing.event.DocumentEvent;
 import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableColumn;
 import javax.swing.table.TableModel;
 import javax.swing.table.TableRowSorter;
@@ -62,14 +64,18 @@ final class ModelViewer extends JPanel {
     title.setFont(JBFont.label().biggerOn(2).asBold());
     lines.add(title);
     for (String note : info.notes) {
-      JBLabel label = new JBLabel(note);
+      JBLabel label = new JBLabel();
+      label.putClientProperty("html.disable", Boolean.TRUE); // notes quote file content, which must not be read as HTML
+      label.setText(note);
       label.setForeground(UIUtil.getContextHelpForeground());
       lines.add(label);
     }
     if (info.error != null) {
-      JBLabel error = new JBLabel(info.error);
+      // a copyable JBLabel shows its text in an HTML pane, so the error (which can quote the file) is escaped
+      JBLabel error = new JBLabel(StringUtil.escapeXmlEntities(info.error));
       error.setForeground(NamedColorUtil.getErrorForeground());
       error.setCopyable(true);
+      error.getAccessibleContext().setAccessibleName(info.error); // screen readers get the text, not its escapes
       lines.add(error);
     }
     JPanel search = new JPanel(new BorderLayout());
@@ -98,6 +104,10 @@ final class ModelViewer extends JPanel {
 
   private JComponent section(ModelInfo.Table t) {
     JBTable table = new JBTable(new Model(t));
+    // cells hold names from the file: a value starting with <html> would be rendered, and its <img src> fetched
+    DefaultTableCellRenderer plain = new DefaultTableCellRenderer();
+    plain.putClientProperty("html.disable", Boolean.TRUE);
+    table.setDefaultRenderer(Object.class, plain);
     TableRowSorter<TableModel> sorter = new TableRowSorter<>(table.getModel());
     table.setRowSorter(sorter);
     sorters.add(sorter);

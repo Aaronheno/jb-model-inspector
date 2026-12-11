@@ -17,6 +17,7 @@ import java.util.Map;
 public final class KerasParser {
   private static final int MAX_JSON = 64 << 20;
   private static final int MAX_NESTING = 16;
+  private static final int MAX_TEXT = 1024;
   private static final String[] KEY_CONFIG = {"units", "filters", "kernel_size", "strides", "pool_size", "padding",
       "activation", "rate", "axis", "input_dim", "output_dim", "num_heads", "key_dim", "return_sequences",
       "target_shape", "batch_shape", "batch_input_shape"};
@@ -30,6 +31,7 @@ public final class KerasParser {
   private final Map<String, Long> classCounts = new LinkedHashMap<>();
   private long layerCount;
   private String lastTopLayer;
+  private long textLeft; // characters the layer rows may still hold, set from config.json's size
 
   private KerasParser(ByteInput in, ModelInfo info) {
     this.in = in;
@@ -57,21 +59,24 @@ public final class KerasParser {
       files.row(e.name(), e.size(), e.compressedSize(), e.method() == 0 ? "stored" : e.method() == 8 ? "deflated" : "method " + e.method());
       if (e.name().equals("metadata.json")) meta = e;
       if (e.name().equals("config.json")) config = e;
-      if (e.name().endsWith(".h5")) info.notes.add(e.name() + " (" + bytes(e.size()) + ") holds the weights in HDF5 format; weights are not inspected.");
+      // each note is a header label; an archive of thousands of .h5 entries must not stall the UI (they stay in the table)
+      if (e.name().endsWith(".h5") && info.notes.size() < 3) info.notes.add(e.name() + " (" + bytes(e.size()) + ") holds the weights in HDF5 format; weights are not inspected.");
     }
     if (meta != null && json(meta) instanceof Map<?, ?> m) {
       m.forEach((k, v) -> {
-        String key = String.valueOf(k).replace('_', ' ');
+        String key = text(k).replace('_', ' ');
         info.overview.put(key.isEmpty() ? key : Character.toUpperCase(key.charAt(0)) + key.substring(1), text(v));
       });
     }
     if (config == null) throw new FormatException(-1, "config.json not found: this zip is not a Keras 3 model archive");
     if (!(json(config) instanceof Map<?, ?> root)) throw new FormatException(-1, "config.json is not a JSON object");
+    // nested layers repeat their parent's name, so row text can outgrow the JSON; an honest config stays far below 2x
+    textLeft = 2 * config.size() + (1 << 20);
     model(root);
   }
 
   private Object json(ZipReader.Entry e) {
-    return Json.parse(new String(ZipReader.read(in, e, MAX_JSON), StandardCharsets.UTF_8), e.name());
+    return Json.parse(new String(ZipReader.read(in, e, MAX_JSON), StandardCharsets.UTF_8), e.name(), in);
   }
 
   private void model(Map<?, ?> root) {
@@ -101,7 +106,7 @@ public final class KerasParser {
       Map<?, ?> lc = map(layer.get("config"));
       String cls = text(layer.get("class_name"));
       String bare = text(lc.get("name") != null ? lc.get("name") : layer.get("name"));
-      String name = prefix + bare;
+      String name = cut(prefix + bare);
       TextList key = new TextList(16);
       for (String k : KEY_CONFIG) {
         Object v = lc.get(k);
@@ -109,7 +114,10 @@ public final class KerasParser {
         key.add(k + "=" + (k.endsWith("shape") ? shape(v) : v instanceof Map<?, ?> m ? text(m.get("class_name")) : text(v)));
       }
       Object inputShape = map(layer.get("build_config")).get("input_shape");
-      layers.row(layerCount++, name, cls, key.toString(), inputShape == null ? "" : shape(inputShape), outputShapes.getOrDefault(bare, ""));
+      String[] cells = {name, cls, key.toString(), inputShape == null ? "" : shape(inputShape), outputShapes.getOrDefault(bare, "")};
+      for (String c : cells) textLeft -= c.length();
+      if (textLeft < 0) throw new FormatException(-1, "config.json: the layer list would hold far more text than the file (corrupt or hostile file)");
+      layers.row(layerCount++, cells[0], cells[1], cells[2], cells[3], cells[4]);
       classCounts.merge(cls, 1L, Long::sum);
       if (depth == 0) {
         lastTopLayer = name;
@@ -128,7 +136,7 @@ public final class KerasParser {
       if ("__keras_tensor__".equals(m.get("class_name"))) {
         Map<?, ?> c = map(m.get("config"));
         if (c.get("keras_history") instanceof List<?> h && !h.isEmpty() && h.get(0) instanceof String producer) {
-          out.putIfAbsent(producer, shape(c.get("shape")));
+          out.putIfAbsent(cut(producer), shape(c.get("shape"))); // cut like the layer names it is looked up by
         }
         return;
       }
@@ -142,7 +150,7 @@ public final class KerasParser {
   private void outputs(Object node, int depth) {
     if (depth > 64 || !(node instanceof List<?> l) || l.isEmpty()) return;
     if (l.get(0) instanceof String name) {
-      io.row("output", name, "", "");
+      io.row("output", cut(name), "", "");
       return;
     }
     for (Object v : l) outputs(v, depth + 1);
@@ -159,20 +167,29 @@ public final class KerasParser {
     if (v instanceof List<?> l) {
       TextList t = new TextList(32);
       for (Object x : l) t.add(text(x));
-      return "[" + t + "]";
+      return cut("[" + t + "]");
     }
     if (v instanceof Map<?, ?> m) {
-      String s = m.toString();
-      return s.length() > 200 ? s.substring(0, 200) + "..." : s;
+      // not m.toString(): that copies the whole subtree again at every nesting level before anything is cut
+      TextList t = new TextList(32);
+      m.forEach((k, x) -> t.add(cut(String.valueOf(k)) + "=" + text(x)));
+      return cut("{" + t + "}");
     }
-    return v.toString();
+    return cut(v.toString());
+  }
+
+  /** A JSON string may be 64 MB long, far too long for one cell or the header. */
+  private static String cut(String s) {
+    if (s.length() <= MAX_TEXT) return s;
+    int end = Character.isHighSurrogate(s.charAt(MAX_TEXT - 1)) ? MAX_TEXT - 1 : MAX_TEXT; // never half an emoji
+    return s.substring(0, end) + "...";
   }
 
   private static String shape(Object v) {
     if (!(v instanceof List<?> l)) return text(v);
     TextList t = new TextList(64);
     for (Object x : l) t.add(text(x));
-    return "(" + t + (l.size() == 1 ? ",)" : ")");
+    return cut("(" + t + (l.size() == 1 ? ",)" : ")"));
   }
 
   private void finish() {

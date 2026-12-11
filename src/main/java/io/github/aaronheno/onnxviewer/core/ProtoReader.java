@@ -34,6 +34,7 @@ final class ProtoReader {
 
   /** Reads the next field tag; false at the end of the message. */
   boolean next() {
+    in.checkCancelled();
     if (pos >= end) {
       checkComplete();
       return false;
@@ -126,7 +127,10 @@ final class ProtoReader {
       return;
     }
     ProtoReader packed = message();
-    while (packed.pos < packed.end) out.accept(packed.varint());
+    while (packed.pos < packed.end) {
+      in.checkCancelled(); // a packed field can be the whole file long
+      out.accept(packed.varint());
+    }
     packed.checkComplete();
   }
 
@@ -138,7 +142,10 @@ final class ProtoReader {
     }
     ProtoReader packed = message();
     packed.wire = 5;
-    while (packed.pos < packed.end) out.accept(packed.float32());
+    while (packed.pos < packed.end) {
+      in.checkCancelled();
+      out.accept(packed.float32());
+    }
     packed.checkComplete();
   }
 

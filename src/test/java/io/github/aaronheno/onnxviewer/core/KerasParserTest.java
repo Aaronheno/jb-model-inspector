@@ -11,7 +11,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.junit.Test;
@@ -144,6 +146,69 @@ public class KerasParserTest {
     ModelInfo info = Fixtures.parse(bytes, "m.keras");
     assertTrue(info.error, info.error.contains("more than the 67108864 this viewer reads"));
     assertEquals(7, e.size());
+  }
+
+  @Test
+  public void jsonWithMillionsOfValuesIsRefused() throws IOException {
+    // 3 bytes per empty object, ~60 bytes of heap each: a 64 MB config.json (60 KB deflated) would need over 1 GB
+    String config = "{\"x\":[" + "{},".repeat(1_100_000) + "{}]}";
+    ModelInfo info = Fixtures.parse(zip(true, "config.json", config), "m.keras");
+    assertNotNull(info.error);
+    assertTrue(info.error, info.error.contains("more than 1,000,000 values"));
+  }
+
+  @Test
+  public void mapTextIsBuiltPieceByPiece() {
+    // Map.toString() copies the whole subtree at every nesting level: 250 nested objects around a 60 MB string
+    // took over 10 s. The text is built from cut pieces instead, so toString() must never be called on a map.
+    Map<String, Object> inner = new LinkedHashMap<>() {
+      @Override
+      public String toString() {
+        throw new AssertionError("copied a whole map");
+      }
+    };
+    inner.put("a", "x".repeat(5000));
+    String text = KerasParser.text(Map.of("k", inner));
+    assertTrue(text, text.startsWith("{k={a=xxx"));
+    assertTrue(text.length() <= 1024 + 3);
+  }
+
+  @Test
+  public void cutNeverSplitsASurrogatePair() {
+    String text = KerasParser.text("a".repeat(1023) + "\uD83D\uDE00");
+    assertEquals("a".repeat(1023) + "...", text);
+  }
+
+  @Test
+  public void longNamesAreCutAndLayerTextIsCapped() throws IOException {
+    // each child of a nested model is named after it: 5,000 empty children of a model with a 5,000-character name
+    // made 25 MB of row text from a 250-byte file, and a 1 MB name with 200,000 children filled a 2 GB heap
+    String config = "{\"class_name\":\"Functional\",\"config\":{\"name\":\"m\",\"layers\":[{\"class_name\":\"Sequential\","
+        + "\"config\":{\"name\":\"" + "n".repeat(5_000) + "\",\"layers\":[" + "{},".repeat(4_999) + "{}]}}]}}";
+    ModelInfo info = Fixtures.parse(zip(true, "config.json", config), "m.keras");
+    assertNotNull(info.error);
+    assertTrue(info.error, info.error.contains("far more text than the file"));
+    long text = 0;
+    for (Object[] row : info.table("Layers").rows) {
+      assertTrue(((String) row[1]).length() <= 1024 + 3);
+      for (Object cell : row) if (cell instanceof String s) text += s.length();
+    }
+    assertTrue(text + " characters in the layer rows", text <= 2L * config.length() + (1 << 20));
+  }
+
+  @Test
+  public void weightEntryNotesAreCapped() throws IOException {
+    String[] entries = new String[2 * 1001];
+    for (int k = 0; k < 1000; k++) {
+      entries[2 * k] = "w" + k + ".h5";
+      entries[2 * k + 1] = "";
+    }
+    entries[2000] = "config.json";
+    entries[2001] = "{}";
+    ModelInfo info = Fixtures.parse(zip(false, entries), "m.keras");
+    assertNull(info.error);
+    assertEquals(1000 + 1, info.table("Archive entries").rows.size());
+    assertEquals(3, info.notes.size()); // one header label per note, so thousands would stall the UI
   }
 
   @Test

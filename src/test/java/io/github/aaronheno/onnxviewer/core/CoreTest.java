@@ -33,6 +33,12 @@ public class CoreTest {
         byte[] big = in.bytes(1000, 150_000); // larger than the window
         assertArrayEquals(java.util.Arrays.copyOfRange(data, 1000, 151_000), big);
         assertEquals(data[5] & 0xFF, in.u8(5)); // and back to the start
+        java.nio.ByteBuffer expected = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        java.util.Random random = new java.util.Random(3);
+        for (int k = 0; k < 5000; k++) { // jumps all over, so cached windows are switched to, replaced and reused
+          int p = random.nextInt(data.length - 8);
+          assertEquals("at " + p, expected.getLong(p), in.i64(p));
+        }
         FormatException e = assertThrows(FormatException.class, () -> in.i32(data.length - 2));
         assertEquals(data.length - 2, e.offset);
       }
@@ -48,6 +54,43 @@ public class CoreTest {
       assertNull(info.error);
       assertEquals("122", info.overview.get("Parameters"));
     }
+  }
+
+  @Test
+  public void cancelledInputStopsReading() {
+    // the editor cancels its input when the tab is closed; the parse must stop at its next check
+    for (String name : List.of("quant.tflite", "tiny.onnx", "tiny.keras")) {
+      ByteInput in = ByteInput.of(Fixtures.bytes(name));
+      in.cancel();
+      assertEquals(name, "Stopped: cancelled", ModelParsers.parse(in, name).error);
+    }
+  }
+
+  @Test
+  public void cancelStopsAPackedField() {
+    // one packed field can be as long as the file (200 MB took a second); the parse must not run on through it
+    byte[] bytes = new byte[4 + 100_000];
+    bytes[0] = 0x0A; // field 1, length-delimited
+    bytes[1] = (byte) 0xA0; // length 100,000 as a varint
+    bytes[2] = (byte) 0x8D;
+    bytes[3] = 0x06;
+    ByteInput in = ByteInput.of(bytes);
+    ProtoReader r = new ProtoReader(in, 0, bytes.length);
+    assertTrue(r.next());
+    in.cancel();
+    long[] read = {0};
+    FormatException e = assertThrows(FormatException.class, () -> r.varints(v -> read[0]++));
+    assertEquals("cancelled", e.getMessage());
+    assertEquals(0, read[0]);
+  }
+
+  @Test
+  public void cancelStopsJson() {
+    // a .keras config.json can be 64 MB of JSON, about a second of parsing
+    ByteInput in = ByteInput.of(new byte[0]);
+    in.cancel();
+    FormatException e = assertThrows(FormatException.class, () -> Json.parse("[1, 2, 3]", "config.json", in));
+    assertEquals("cancelled", e.getMessage());
   }
 
   @Test

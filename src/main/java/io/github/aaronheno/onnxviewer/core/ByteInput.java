@@ -10,17 +10,24 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
 /**
- * Random-access little-endian reads over a file or a byte array. A file is read through a 64 KB window, so
- * skipping over tensor data costs nothing and a large model is never loaded into memory. Every read is
- * bounds-checked and fails with a {@link FormatException} at the offending offset.
+ * Random-access little-endian reads over a file or a byte array. A file is read through a few cached 64 KB
+ * windows, so skipping over tensor data costs nothing and a large model is never loaded into memory. Every read
+ * is bounds-checked and fails with a {@link FormatException} at the offending offset.
  */
 public final class ByteInput implements Closeable {
   private static final int WINDOW = 1 << 16;
+  // a FlatBuffers table, its vtable and the vectors and strings it points to can lie far apart, so reads jump
+  // between up to about ten regions per entry; with one window each jump reread 64 KB (minutes for a hostile file)
+  private static final int WINDOWS = 16;
 
   private final FileChannel channel; // null when backed by an array; the window then covers the whole array
   private final long size;
+  private final ByteBuffer[] windows = new ByteBuffer[WINDOWS]; // file only: recent windows, refilled in turn
+  private final long[] starts = new long[WINDOWS];
+  private int oldest;
   private ByteBuffer window;
   private long windowStart;
+  private volatile boolean cancelled;
 
   private ByteInput(FileChannel channel, long size, ByteBuffer window) {
     this.channel = channel;
@@ -34,11 +41,26 @@ public final class ByteInput implements Closeable {
 
   public static ByteInput open(Path path) throws IOException {
     FileChannel channel = FileChannel.open(path, StandardOpenOption.READ);
-    return new ByteInput(channel, channel.size(), ByteBuffer.allocate(0));
+    try {
+      return new ByteInput(channel, channel.size(), ByteBuffer.allocate(0));
+    } catch (IOException | RuntimeException e) {
+      channel.close(); // Windows keeps an open file locked
+      throw e;
+    }
   }
 
   public long size() {
     return size;
+  }
+
+  /** Makes the parse reading this input stop at its next check, from any thread (the editor's tab was closed). */
+  public void cancel() {
+    cancelled = true;
+  }
+
+  /** Called in the parsers' hot loops. A flag, not a thread interrupt: that closes any NIO channel the thread reads, the IDE's too. */
+  void checkCancelled() {
+    if (cancelled) throw new FormatException(-1, "cancelled");
   }
 
   // at() may replace the window, so it must run before `window` is read: never write window.get(at(...)).
@@ -91,18 +113,29 @@ public final class ByteInput implements Closeable {
     }
   }
 
-  /** Index into {@link #window} where {@code len} bytes at {@code pos} start, refilling the window if needed. */
+  /** Index into {@link #window} where {@code len} bytes at {@code pos} start, switching to or refilling a window if needed. */
   private int at(long pos, int len) {
     check(pos, len);
-    long rel = pos - windowStart;
-    if (rel < 0 || rel + len > window.limit()) {
-      ByteBuffer next = ByteBuffer.allocate((int) Math.min(WINDOW, size - pos)).order(ByteOrder.LITTLE_ENDIAN);
-      read(next, pos);
-      window = next.flip();
-      windowStart = pos;
-      rel = 0;
+    if (!holds(window, windowStart, pos, len)) {
+      int k = 0;
+      while (k < WINDOWS && !holds(windows[k], starts[k], pos, len)) k++;
+      if (k == WINDOWS) {
+        k = oldest;
+        oldest = (oldest + 1) % WINDOWS;
+        if (windows[k] == null) windows[k] = ByteBuffer.allocate((int) Math.min(WINDOW, size)).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer w = windows[k].clear().limit((int) Math.min(WINDOW, size - pos));
+        read(w, pos);
+        w.flip();
+        starts[k] = pos;
+      }
+      window = windows[k];
+      windowStart = starts[k];
     }
-    return (int) rel;
+    return (int) (pos - windowStart);
+  }
+
+  private static boolean holds(ByteBuffer w, long start, long pos, int len) {
+    return w != null && pos >= start && pos - start + len <= w.limit();
   }
 
   private void read(ByteBuffer into, long pos) {

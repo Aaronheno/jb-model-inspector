@@ -5,8 +5,9 @@ import java.nio.charset.StandardCharsets;
 /**
  * Minimal FlatBuffers reader (https://flatbuffers.dev/internals/): tables with vtables, offsets, vectors and
  * strings. Every position is bounds-checked by {@link ByteInput}. FlatBuffers can point many offsets at the
- * same data, so the vectors and strings this reader materialises are charged against a budget proportional
- * to the file size; a file that tries to make the reader do far more work than its size justifies is stopped.
+ * same data, so every vector element visited and every vector and string materialised is charged against a
+ * budget proportional to the file size; a file that tries to make the reader do far more work than its size
+ * justifies is stopped.
  */
 final class FlatBuffers {
   static final int MAX_VECTOR = 10_000_000;
@@ -16,7 +17,8 @@ final class FlatBuffers {
 
   FlatBuffers(ByteInput in) {
     this.in = in;
-    this.budget = 16L * in.size() + (1 << 20);
+    // an honest file visits each entry once, at well under one unit per byte, so 4x leaves wide headroom
+    this.budget = 4L * in.size() + (1 << 20);
   }
 
   long root() {
@@ -82,6 +84,7 @@ final class FlatBuffers {
 
   /** Position of the table that element {@code k} of a vector of tables points to. */
   long element(long vector, int k) {
+    charge(vector, 0); // every element may point at the same table, so visits are charged, not distinct data
     return ref(vector + 4 + 4L * k);
   }
 
@@ -107,7 +110,8 @@ final class FlatBuffers {
     return n > max ? text + "..." : text;
   }
 
-  private void charge(long pos, long amount) {
+  void charge(long pos, long amount) {
+    in.checkCancelled();
     budget -= amount + 1;
     if (budget < 0) {
       throw new FormatException(pos, "the file refers to the same data far more often than its size allows (corrupt or hostile file)");

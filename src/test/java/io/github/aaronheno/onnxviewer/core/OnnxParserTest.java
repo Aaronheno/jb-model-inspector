@@ -237,6 +237,33 @@ public class OnnxParserTest {
   }
 
   @Test
+  public void externalFileNoteIsCapped() {
+    Proto graph = new Proto();
+    for (int k = 0; k < 1000; k++) {
+      graph.msg(5, new Proto().varint(2, FLOAT).str(8, "w" + k).msg(13, new Proto().str(1, "location").str(2, "part" + k + ".bin")).varint(14, 1));
+    }
+    ModelInfo info = parse(model(graph));
+    assertNull(info.error);
+    String note = info.notes.get(0);
+    assertTrue(note, note.startsWith("Tensor data is stored in external files, which are not read: part0.bin, part1.bin"));
+    assertTrue(note, note.endsWith(", ... (+984 more)"));
+  }
+
+  @Test
+  public void distinctOpTypesArePooledPastTheRowLimit() {
+    Proto graph = new Proto();
+    for (int k = 0; k < ModelInfo.MAX_ROWS + 5; k++) graph.msg(1, new Proto().str(4, "Op" + k));
+    ModelInfo info = parse(model(graph));
+    assertNull(info.error);
+    ModelInfo.Table types = info.table("Op types");
+    assertEquals(ModelInfo.MAX_ROWS, types.rows.size());
+    assertEquals(0, types.dropped);
+    assertEquals(6L, types.find(0, "(other op types)")[1]);
+    assertEquals("Op" + (ModelInfo.MAX_ROWS - 1), info.table("Nodes").rows.get(ModelInfo.MAX_ROWS - 1)[1]); // node rows keep their type
+    assertEquals(ModelInfo.count(ModelInfo.MAX_ROWS + 5), info.overview.get("Nodes"));
+  }
+
+  @Test
   public void notAnOnnxFile() {
     ModelInfo info = Fixtures.parse("hello world, this is text".getBytes(), "x.onnx");
     assertNotNull(info.error);

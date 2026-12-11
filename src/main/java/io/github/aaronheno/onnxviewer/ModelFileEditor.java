@@ -28,6 +28,7 @@ final class ModelFileEditor extends UserDataHolderBase implements FileEditor {
   private final VirtualFile file;
   private final JBLoadingPanel panel;
   private volatile boolean disposed;
+  private volatile ByteInput input; // while a parse runs, so dispose() can cancel it
   /** Completes once the viewer is on screen; tests wait on it. */
   final CompletableFuture<ModelInfo> shown = new CompletableFuture<>();
 
@@ -36,8 +37,7 @@ final class ModelFileEditor extends UserDataHolderBase implements FileEditor {
     panel = new JBLoadingPanel(new BorderLayout(), this);
     panel.startLoading();
     // shortcut: the view does not refresh when the file changes on disk, add a VFS listener if users ask
-    // shortcut: closing the tab does not cancel a parse in progress, add a cancellation check if huge files make it noticeable
-    CompletableFuture.supplyAsync(() -> load(file), AppExecutorUtil.getAppExecutorService())
+    CompletableFuture.supplyAsync(this::load, AppExecutorUtil.getAppExecutorService())
         .exceptionally(ModelFileEditor::failed)
         .thenAccept(info -> ApplicationManager.getApplication().invokeLater(() -> {
           panel.add(new ModelViewer(info), BorderLayout.CENTER);
@@ -47,20 +47,31 @@ final class ModelFileEditor extends UserDataHolderBase implements FileEditor {
         }, ModalityState.any(), o -> disposed));
   }
 
-  private static ModelInfo load(VirtualFile file) {
+  private ModelInfo load() {
     try {
       Path path = file.getFileSystem().getNioPath(file);
       if (path != null && Files.isRegularFile(path)) {
         try (ByteInput in = ByteInput.open(path)) {
-          return ModelParsers.parse(in, file.getName());
+          return parse(in);
         }
       }
       if (file.getLength() > MAX_IN_MEMORY) {
         throw new IllegalStateException("this file is not on the local disk and is larger than " + ModelInfo.bytes(MAX_IN_MEMORY));
       }
-      return ModelParsers.parse(ByteInput.of(file.contentsToByteArray()), file.getName());
+      return parse(ByteInput.of(file.contentsToByteArray()));
     } catch (Exception e) {
       return failed(e);
+    }
+  }
+
+  /** Parses {@code in}, cancelled once the editor is disposed; tests call it directly. */
+  ModelInfo parse(ByteInput in) {
+    input = in;
+    try {
+      if (disposed) in.cancel(); // dispose() ran before it could see this input
+      return ModelParsers.parse(in, file.getName());
+    } finally {
+      input = null; // an in-memory input holds the whole file
     }
   }
 
@@ -112,5 +123,7 @@ final class ModelFileEditor extends UserDataHolderBase implements FileEditor {
   @Override
   public void dispose() {
     disposed = true;
+    ByteInput in = input;
+    if (in != null) in.cancel(); // the parse stops at its next check instead of running on in the pool
   }
 }

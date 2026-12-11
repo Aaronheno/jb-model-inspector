@@ -27,6 +27,7 @@ public final class TfliteParser {
   private static final Map<Integer, String> OPS = loadOps();
   private static final int NAME = 1024;
   private static final int CUSTOM = 32;
+  private static final String[] TENSOR_PAST_ROWS = {"(past the first " + count(ModelInfo.MAX_ROWS) + " tensors)", "", "", ""};
 
   private final FlatBuffers fb;
   private final ModelInfo info;
@@ -76,7 +77,11 @@ public final class TfliteParser {
 
     long codes = fb.ref(m, 1);
     String[] opNames = new String[fb.length(codes, 4)];
-    for (int k = 0; k < opNames.length; k++) {
+    // a real model lists each op type once; past MAX_ROWS one shared name stands in, so millions of entries
+    // pointing at one code table cannot fill the heap with copies of its name
+    int named = Math.min(opNames.length, ModelInfo.MAX_ROWS);
+    java.util.Arrays.fill(opNames, named, opNames.length, "(past the first " + count(ModelInfo.MAX_ROWS) + " op codes)");
+    for (int k = 0; k < named; k++) {
       long oc = fb.element(codes, k);
       // the real code is the larger of deprecated_builtin_code (int8, field 0) and builtin_code (int32, field 3)
       int code = Math.max((byte) fb.u8(oc, 0, 0), fb.i32(oc, 3, 0));
@@ -105,7 +110,7 @@ public final class TfliteParser {
       long buf = fb.u32(e, 1, 0);
       String value = buf < bufferSize.length ? bytes(bufferSize[(int) buf]) : "missing buffer " + buf;
       if (name.equals("min_runtime_version") && buf < bufferSize.length) value = bufferText(buffers, (int) buf);
-      metadata.put(name, value);
+      if (metadata.size() < ModelInfo.MAX_ROWS) metadata.put(name, value); // capped like table rows: each is an overview row
     }
 
     // shortcut: signature_defs and operator builtin_options are not read, add them if users ask for them
@@ -118,15 +123,17 @@ public final class TfliteParser {
   private Map<Long, Long> externalBuffers(long m) {
     Map<Long, Long> lengths = new HashMap<>();
     long groups = fb.ref(m, 8);
-    String[] groupNames = new String[fb.length(groups, 4)];
+    // names past MAX_ROWS are not read (those groups show as "group N"): each entry may point at one long name
+    String[] groupNames = new String[Math.min(fb.length(groups, 4), ModelInfo.MAX_ROWS)];
     for (int k = 0; k < groupNames.length; k++) groupNames[k] = fb.string(fb.element(groups, k), 0, NAME);
     long ext = fb.ref(m, 9);
     int n = fb.length(ext, 4);
     for (int k = 0; k < n; k++) {
       long e = fb.element(ext, k);
-      lengths.put(fb.u32(e, 0, 0), fb.i64(e, 3, 0));
+      // shortcut: tensors in external buffers past the first MAX_ROWS ids count no parameters, raise it if real models get there
+      if (lengths.size() < ModelInfo.MAX_ROWS) lengths.put(fb.u32(e, 0, 0), fb.i64(e, 3, 0));
       long group = fb.u32(e, 1, 0);
-      externalFiles.add(group < groupNames.length ? groupNames[(int) group] : "group " + group);
+      if (externalFiles.size() < ModelInfo.MAX_ROWS) externalFiles.add(group < groupNames.length ? groupNames[(int) group] : "group " + group);
     }
     return lengths;
   }
@@ -161,7 +168,8 @@ public final class TfliteParser {
       String typeName = type < TYPES.length ? TYPES[type] : "type " + type;
       String shapeText = shape(signature.length == shape.length ? signature : shape);
       tensors.row((long) s, (long) t, tname, typeName, shapeText, buffer, size, quant);
-      tensorText[t] = new String[] {tname, typeName, shapeText, quant};
+      // past MAX_ROWS one shared entry stands in: every tensor offset may point at one table with a long name
+      tensorText[t] = t < ModelInfo.MAX_ROWS ? new String[] {tname, typeName, shapeText, quant} : TENSOR_PAST_ROWS;
       tensorCount++;
     }
 
@@ -174,7 +182,9 @@ public final class TfliteParser {
       long op = fb.element(ov, o);
       long code = fb.u32(op, 0, 0);
       String opName = code < opNames.length ? opNames[(int) code] : "invalid opcode index " + code;
-      opCounts.merge(opName, 1L, Long::sum);
+      // past the row limit further distinct op types are pooled, so a file of unique indices cannot fill the heap
+      boolean pooled = opCounts.size() >= ModelInfo.MAX_ROWS - 1 && !opCounts.containsKey(opName);
+      opCounts.merge(pooled ? "(other op types)" : opName, 1L, Long::sum);
       ops.row((long) s, (long) o, opName, names(tensorText, fb.ints(op, 1)), names(tensorText, fb.ints(op, 2)));
       opCount++;
     }
@@ -189,9 +199,14 @@ public final class TfliteParser {
     return idx >= 0 && idx < tensorText.length ? tensorText[idx][k] : "";
   }
 
-  private static String names(String[][] tensorText, int[] indices) {
+  private String names(String[][] tensorText, int[] indices) {
     TextList list = new TextList(64);
-    for (int idx : indices) list.add(nameOf(tensorText, idx));
+    for (int idx : indices) {
+      String name = nameOf(tensorText, idx);
+      // copied into this cell: every op may list the same long-named tensor, so the copy is charged, not just the index
+      if (!list.full()) fb.charge(-1, name.length());
+      list.add(name);
+    }
     return list.toString();
   }
 
@@ -228,7 +243,9 @@ public final class TfliteParser {
     opCounts.forEach(opTypes::row);
     info.notes.add("The parameter estimate adds up the element counts of tensors that have data in a buffer.");
     if (!externalFiles.isEmpty()) {
-      info.notes.add("Some weights are stored in external files, which are not read: " + String.join(", ", externalFiles));
+      TextList files = new TextList(16); // one header line: a file per buffer would otherwise make it megabytes long
+      externalFiles.forEach(files::add);
+      info.notes.add("Some weights are stored in external files, which are not read: " + files);
     }
     info.summary = "TFLite" + (version < 0 ? "" : " · schema v" + version) + " · " + count(subgraphs) + " subgraph"
         + (subgraphs == 1 ? "" : "s") + " · " + count(opCount) + " operators · ~" + count(params) + " parameters ("
